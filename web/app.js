@@ -93,6 +93,9 @@ const state = {
     areaGroups: new Map(),
     pollTimer: null,
     toastTimer: null,
+    faceAuthHideTimer: null,
+    areaDialogClosing: false,
+    areaDialogCloseTimer: null,
     danmakuComposing: false,
     danmakuWorkerRunning: false,
     danmakuQueue: [],
@@ -100,6 +103,8 @@ const state = {
     danmakuSequence: 0,
     danmakuSettings: loadDanmakuSettings(),
 };
+
+const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 function setStatus(element, message, kind = "") {
     element.textContent = message;
@@ -160,7 +165,7 @@ function setMode(mode) {
 }
 
 function showLogin() {
-    closeAreaDialog({ restoreFocus: false });
+    closeAreaDialog({ restoreFocus: false, immediate: true });
     state.authenticated = false;
     state.room = null;
     state.partitionsLoaded = false;
@@ -189,7 +194,7 @@ function showLogin() {
     state.danmakuRecent = [];
     elements.danmakuInput.value = "";
     elements.danmakuStatus.textContent = "";
-    hideFaceAuth();
+    hideFaceAuth({ immediate: true });
     updateDanmakuControls();
     renderDanmakuRecords();
     hideQrFrame();
@@ -292,9 +297,30 @@ function updateRoomActionButtons() {
     elements.stopButton.disabled = liveStatus == null || liveStatus !== 1;
 }
 
-function renderRoom(room) {
-    state.room = room;
-    const roomId = normalizeRoomId(room.roomId);
+function renderRoom(room, options = {}) {
+    const syncFields = options.syncFields || null;
+    const syncAll = syncFields === null;
+    const syncField = (field) => syncAll || syncFields.includes(field);
+
+    state.room = syncAll
+        ? room
+        : {
+              ...(state.room || room),
+              roomId: room.roomId,
+              uid: room.uid,
+              liveStatus: room.liveStatus,
+              ...(syncField("title") ? { title: room.title } : {}),
+              ...(syncField("tags") ? { tags: room.tags } : {}),
+              ...(syncField("area")
+                  ? {
+                        areaId: room.areaId,
+                        areaName: room.areaName,
+                        parentAreaId: room.parentAreaId,
+                        parentAreaName: room.parentAreaName,
+                    }
+                  : {}),
+          };
+    const roomId = normalizeRoomId(state.room.roomId);
     elements.roomIdInput.value = roomId;
     if (state.danmakuSettings.roomId !== roomId) {
         state.danmakuSettings = saveDanmakuSettings({
@@ -302,20 +328,22 @@ function renderRoom(room) {
             roomId,
         });
     }
-    elements.currentTitle.textContent = room.title || "--";
-    elements.titleInput.value = room.title || "";
-    elements.tagsInput.value = (room.tags || []).join(",");
-    elements.liveStatus.textContent = liveStatusText(room.liveStatus);
-    elements.liveStatus.className = `badge ${room.liveStatus === 1 ? "badge-live" : "badge-muted"}`;
+    elements.currentTitle.textContent = state.room.title || "--";
+    if (syncField("title")) elements.titleInput.value = state.room.title || "";
+    if (syncField("tags")) elements.tagsInput.value = (state.room.tags || []).join(",");
+    elements.liveStatus.textContent = liveStatusText(state.room.liveStatus);
+    elements.liveStatus.className = `badge ${state.room.liveStatus === 1 ? "badge-live" : "badge-muted"}`;
     elements.saveTitleButton.disabled = false;
     elements.saveTagsButton.disabled = false;
     updateRoomActionButtons();
-    if (roomsPartitionsAvailable() && resolveArea(room.areaId)) {
-        selectArea(room.areaId);
-    } else {
-        state.selectedAreaId = room.areaId;
-        elements.selectedAreaSummary.textContent = `${room.parentAreaName || "分区"} / ${room.areaName || room.areaId}`;
-        elements.saveAreaButton.disabled = true;
+    if (syncField("area")) {
+        if (roomsPartitionsAvailable() && resolveArea(state.room.areaId)) {
+            selectArea(state.room.areaId);
+        } else {
+            state.selectedAreaId = state.room.areaId;
+            elements.selectedAreaSummary.textContent = `${state.room.parentAreaName || "分区"} / ${state.room.areaName || state.room.areaId}`;
+            elements.saveAreaButton.disabled = true;
+        }
     }
     elements.openAreaDialogButton.disabled = !roomsPartitionsAvailable();
 }
@@ -648,6 +676,13 @@ function setPendingArea(areaId, options = {}) {
 function openAreaDialog() {
     if (!roomsPartitionsAvailable()) return;
 
+    if (state.areaDialogClosing) {
+        window.clearTimeout(state.areaDialogCloseTimer);
+        state.areaDialogCloseTimer = null;
+        state.areaDialogClosing = false;
+        elements.areaDialog.classList.remove("is-closing");
+    }
+
     state.areaDialogOpen = true;
     state.pendingAreaId = null;
     elements.areaSearchInput.value = "";
@@ -667,16 +702,48 @@ function openAreaDialog() {
     });
 }
 
-function closeAreaDialog(options = {}) {
+function finalizeAreaDialogClose(options = {}) {
+    window.clearTimeout(state.areaDialogCloseTimer);
+    state.areaDialogCloseTimer = null;
+    state.areaDialogClosing = false;
+    elements.areaDialog.classList.remove("is-closing");
     if (elements.areaDialog.open) elements.areaDialog.close();
-    state.areaDialogOpen = false;
-    state.pendingAreaId = null;
-    updateAreaButtonSelection(null);
-    updateAreaDialogSelection();
     document.body.classList.remove("dialog-open");
     if (options.restoreFocus !== false) {
         window.requestAnimationFrame(() => elements.openAreaDialogButton.focus());
     }
+}
+
+function closeAreaDialog(options = {}) {
+    if (!elements.areaDialog.open) {
+        state.areaDialogOpen = false;
+        state.pendingAreaId = null;
+        updateAreaButtonSelection(null);
+        updateAreaDialogSelection();
+        document.body.classList.remove("dialog-open");
+        return;
+    }
+    if (state.areaDialogClosing) {
+        if (options.immediate) finalizeAreaDialogClose(options);
+        return;
+    }
+
+    state.areaDialogOpen = false;
+    state.pendingAreaId = null;
+    updateAreaButtonSelection(null);
+    updateAreaDialogSelection();
+
+    if (options.immediate || prefersReducedMotion.matches) {
+        finalizeAreaDialogClose(options);
+        return;
+    }
+
+    state.areaDialogClosing = true;
+    elements.areaDialog.classList.add("is-closing");
+    state.areaDialogCloseTimer = window.setTimeout(
+        () => finalizeAreaDialogClose(options),
+        240,
+    );
 }
 
 function filterAreaTags() {
@@ -832,7 +899,7 @@ async function saveField(field) {
     setStatus(elements.actionStatus, "正在保存...");
     try {
         const result = await request("/api/room/update", { method: "POST", body });
-        renderRoom(result.data);
+        renderRoom(result.data, { syncFields: [field] });
         setStatus(elements.actionStatus, "保存成功", "success");
         showToast("直播间信息已更新", "success");
     } catch (error) {
@@ -841,25 +908,54 @@ async function saveField(field) {
     }
 }
 
-function hideFaceAuth() {
-    elements.faceAuthPanel.classList.add("hidden");
-    elements.faceAuthQrFrame.classList.add("hidden");
-    elements.faceAuthQrImage.removeAttribute("src");
+function hideFaceAuth(options = {}) {
+    const panel = elements.faceAuthPanel;
+    window.clearTimeout(state.faceAuthHideTimer);
+    state.faceAuthHideTimer = null;
+    elements.faceAuthQrFrame.classList.add("qr-hidden");
+
+    const finish = () => {
+        panel.classList.add("hidden");
+        panel.setAttribute("aria-hidden", "true");
+        elements.faceAuthQrImage.removeAttribute("src");
+    };
+
+    if (options.immediate || panel.classList.contains("hidden")) {
+        finish();
+        return;
+    }
+
+    panel.setAttribute("aria-hidden", "true");
+    panel.classList.add("is-collapsed");
+    if (prefersReducedMotion.matches) {
+        finish();
+        return;
+    }
+    state.faceAuthHideTimer = window.setTimeout(finish, 320);
 }
 
 function showFaceAuth(error) {
+    window.clearTimeout(state.faceAuthHideTimer);
+    state.faceAuthHideTimer = null;
     elements.faceAuthMessage.textContent = error.message || "本次开播需要完成 B 站官方人脸认证";
     const qr = typeof error.faceAuthQr === "string" ? error.faceAuthQr : "";
     if (qr.startsWith("data:image/")) {
         elements.faceAuthQrImage.src = qr;
-        elements.faceAuthQrFrame.classList.remove("hidden");
+        elements.faceAuthQrFrame.classList.remove("qr-hidden");
     } else {
         elements.faceAuthQrImage.removeAttribute("src");
-        elements.faceAuthQrFrame.classList.add("hidden");
+        elements.faceAuthQrFrame.classList.add("qr-hidden");
     }
 
-    elements.faceAuthPanel.classList.remove("hidden");
-    elements.faceAuthPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    const panel = elements.faceAuthPanel;
+    panel.classList.remove("hidden");
+    panel.setAttribute("aria-hidden", "false");
+    void panel.offsetHeight;
+    panel.classList.remove("is-collapsed");
+    panel.scrollIntoView({
+        behavior: prefersReducedMotion.matches ? "auto" : "smooth",
+        block: "nearest",
+    });
 }
 
 async function startStream() {
@@ -981,8 +1077,12 @@ elements.areaDialog.addEventListener("click", (event) => {
     if (event.target === elements.areaDialog) closeAreaDialog();
 });
 elements.areaDialog.addEventListener("close", () => {
+    window.clearTimeout(state.areaDialogCloseTimer);
+    state.areaDialogCloseTimer = null;
+    state.areaDialogClosing = false;
     state.areaDialogOpen = false;
     state.pendingAreaId = null;
+    elements.areaDialog.classList.remove("is-closing");
     updateAreaButtonSelection(null);
     updateAreaDialogSelection();
     document.body.classList.remove("dialog-open");

@@ -5,9 +5,32 @@ import type { AddressInfo } from "net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp, diffTags, normalizeTags } from "../src/app";
 import { BiliApiError, MockBiliClient, parseProxyConfig } from "../src/client";
+import type { BiliAuthCredentials, RoomInfo, RoomUpdate } from "../src/client";
 import { parseRuntimeConfig } from "../src/config";
 
 const servers: Server[] = [];
+
+class StaleReadClient extends MockBiliClient {
+    private staleSnapshots: RoomInfo[] = [];
+
+    override async getRoomInfo(
+        credentials: BiliAuthCredentials,
+        roomId?: string,
+    ): Promise<RoomInfo> {
+        const stale = this.staleSnapshots.shift();
+        return stale || super.getRoomInfo(credentials, roomId);
+    }
+
+    override async updateRoom(
+        credentials: BiliAuthCredentials,
+        roomId: string,
+        update: RoomUpdate,
+    ): Promise<void> {
+        const snapshot = await super.getRoomInfo(credentials, roomId);
+        await super.updateRoom(credentials, roomId, update);
+        this.staleSnapshots.push(snapshot);
+    }
+}
 
 async function startServer(client = new MockBiliClient()) {
     const app = createApp({ client, mode: "mock" });
@@ -289,6 +312,28 @@ describe("WebUI API", () => {
         const updated = await readJson(updateResponse);
         expect(updated.code).toBe(0);
         expect(updated.data.title).toBe("新的直播标题");
+        expect(updated.data.areaId).toBe(236);
+        expect(updated.data.areaName).toBe("音乐");
+        expect(updated.data.tags).toEqual(["WebUI", "直播"]);
+    });
+
+    it("returns accepted metadata when room_info reads lag behind the update", async () => {
+        const baseUrl = await startServer(new StaleReadClient());
+        const cookie = await login(baseUrl);
+
+        const updateResponse = await fetch(`${baseUrl}/api/room/update`, {
+            method: "POST",
+            headers: { Cookie: cookie, "Content-Type": "application/json" },
+            body: JSON.stringify({
+                title: "延迟写入标题",
+                partitionId: 236,
+                tags: ["WebUI", "直播"],
+            }),
+        });
+        const updated = await readJson(updateResponse);
+
+        expect(updateResponse.status).toBe(200);
+        expect(updated.data.title).toBe("延迟写入标题");
         expect(updated.data.areaId).toBe(236);
         expect(updated.data.areaName).toBe("音乐");
         expect(updated.data.tags).toEqual(["WebUI", "直播"]);

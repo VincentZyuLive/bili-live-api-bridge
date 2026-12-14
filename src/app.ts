@@ -190,19 +190,30 @@ async function applyRoomUpdate(
     input: { title?: unknown; partitionId?: unknown; tags?: unknown },
 ): Promise<RoomInfo> {
     const current = await client.getRoomInfo(credentials, roomId);
+    const next: RoomInfo = { ...current, tags: [...current.tags] };
     const update: RoomUpdate = {};
 
     const title = optionalTitle(input.title);
-    if (title !== undefined && title !== current.title) update.title = title;
+    if (title !== undefined && title !== current.title) {
+        update.title = title;
+        next.title = title;
+    }
 
     const areaId = optionalAreaId(input.partitionId);
     if (areaId !== undefined && areaId !== current.areaId) {
         const partitions = await client.getPartitions(credentials, { pinyinPro: false });
-        const knownArea = partitions.some((group) =>
-            group.list.some((area) => Number(area.id) === areaId),
+        const group = partitions.find((candidate) =>
+            candidate.list.some((area) => Number(area.id) === areaId),
         );
-        if (!knownArea) throw new HttpError(400, "partitionId is not in the live partition list");
+        const area = group?.list.find((candidate) => Number(candidate.id) === areaId);
+        if (!group || !area) {
+            throw new HttpError(400, "partitionId is not in the live partition list");
+        }
         update.areaId = areaId;
+        next.areaId = areaId;
+        next.areaName = area.name;
+        next.parentAreaId = Number(area.parentId);
+        next.parentAreaName = area.parentName;
     }
 
     if (input.tags !== undefined) {
@@ -210,11 +221,13 @@ async function applyRoomUpdate(
         const tagDiff = diffTags(current.tags, nextTags);
         if (tagDiff.addTag) update.addTag = tagDiff.addTag;
         if (tagDiff.delTag) update.delTag = tagDiff.delTag;
+        if (tagDiff.addTag || tagDiff.delTag) next.tags = nextTags;
     }
 
     if (Object.keys(update).length === 0) return current;
     await client.updateRoom(credentials, roomId, update);
-    return client.getRoomInfo(credentials, roomId);
+    // Bilibili's room_info read can lag behind the write; return the accepted values.
+    return next;
 }
 
 function asyncRoute(
