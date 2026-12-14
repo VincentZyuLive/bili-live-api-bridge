@@ -16,6 +16,10 @@ function main(): void {
         return;
     }
 
+    if (process.platform === "win32") {
+        process.title = `Bili Live Bridge - ${config.port}`;
+    }
+
     let client;
     try {
         client = config.mode === "mock" ? new MockBiliClient() : new BiliClient();
